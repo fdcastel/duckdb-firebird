@@ -28,10 +28,11 @@ bool FirebirdColumnTakes(const FirebirdColumnDesc *desc, const Value &value);
 class FirebirdQueryBuilder {
 public:
     // A filter the scan applies itself. `column` indexes column_ids; `filter`
-    // points into the TableFilterSet passed to Build().
+    // points into the TableFilterSet passed to Build(), or to `owned`.
     struct ScanFilter {
         column_t column;
         const TableFilter *filter;
+        shared_ptr<TableFilter> owned = nullptr;
     };
 
     struct Result {

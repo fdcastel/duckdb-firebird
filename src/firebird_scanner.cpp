@@ -1291,6 +1291,12 @@ static bool OpenNextPartitionCursor(ClientContext &ctx,
     // Every partition gets the same filters, so one executor per worker.
     if (!local.scan_filter_executor) {
         for (const auto &f : query.scan_filters) {
+            if (f.column >= gstate.column_ids.size() ||
+                (gstate.column_ids[f.column] != COLUMN_IDENTIFIER_ROW_ID &&
+                 gstate.column_ids[f.column] >= bind.column_types.size())) {
+                throw InternalException("firebird_scan: a filter on '%s' names a column the scan does not read",
+                                        bind.table_name);
+            }
             const auto cid = gstate.column_ids[f.column];
             const auto type = cid == COLUMN_IDENTIFIER_ROW_ID ? LogicalType(LogicalType::BIGINT) : bind.column_types[cid];
             auto expr = f.filter->ToExpression(BoundReferenceExpression(type, f.column));
@@ -2497,6 +2503,63 @@ static bool TryExtractInList(Expression &expr, idx_t &out_col,
     return true;
 }
 
+// Detects `col IN ('a', 'b', ...)` and `col = 'a' OR col = 'b' ...`: the
+// planner hands a short IN list over in the second form.
+static bool TryExtractTextList(Expression &expr, idx_t &out_col,
+                               duckdb::vector<std::string> &out_values) {
+    if (TryExtractInList(expr, out_col, out_values)) return true;
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION ||
+        expr.GetExpressionType() != ExpressionType::CONJUNCTION_OR) {
+        return false;
+    }
+#ifdef FIREBIRD_DUCKDB_V2
+    const auto &children = expr.Cast<BoundConjunctionExpression>().GetChildren();
+#else
+    const auto &children = expr.Cast<BoundConjunctionExpression>().children;
+#endif
+    out_values.clear();
+    for (size_t i = 0; i < children.size(); ++i) {
+        idx_t col = 0;
+        std::string value;
+        duckdb::vector<std::string> values;
+        if (TryExtractEquality(*children[i], col, value)) {
+            values.push_back(std::move(value));
+        } else if (!TryExtractTextList(*children[i], col, values)) {
+            return false;
+        }
+        if (i > 0 && col != out_col) return false;
+        out_col = col;
+        for (auto &v : values) out_values.push_back(std::move(v));
+    }
+    return !out_values.empty();
+}
+
+// How a text column's charset takes a value.
+enum class CharsetFit {
+    TAKES,
+    LACKS_CHARACTER,  // no row holds it, and Firebird refuses it
+    UNKNOWN,          // we have no table for this charset
+};
+
+static CharsetFit FitCharset(int16_t charset_id, const std::string &value) {
+    std::string bytes;
+    switch (charset_id) {
+    case 0: case 1: case 2: case 3: case 4:  // NONE, OCTETS, ASCII, UNICODE_FSS, UTF8
+        return CharsetFit::TAKES;
+    case 21:
+        return TryEncodeNoneLiteral(value, NoneEncoding::ISO_8859_1, bytes) ? CharsetFit::TAKES
+                                                                            : CharsetFit::LACKS_CHARACTER;
+    case 53:
+        return TryEncodeNoneLiteral(value, NoneEncoding::WIN1252, bytes) ? CharsetFit::TAKES
+                                                                         : CharsetFit::LACKS_CHARACTER;
+    default:
+        for (const char c : value) {
+            if (static_cast<unsigned char>(c) >= 0x80) return CharsetFit::UNKNOWN;
+        }
+        return CharsetFit::TAKES;
+    }
+}
+
 static void FirebirdScanPushdownComplexFilter(
     ClientContext & /*ctx*/, LogicalGet &get, FunctionData *bind_data_p,
     vector<unique_ptr<Expression>> &filters) {
@@ -2580,6 +2643,58 @@ static void FirebirdScanPushdownComplexFilter(
                 bind.extra_predicates.push_back(std::move(ep));
                 it = filters.erase(it);
                 continue;
+            }
+        }
+
+        // --- text_col IN ('a', 'b', ...) -----------------------------------
+        // The planner would offer this list to the scan as an optional filter
+        // and check it again itself, byte by byte. That drops the rows only
+        // Firebird finds equal: a case-insensitive collation, trailing
+        // spaces. `=` and NOT IN follow the column's collation, so IN does
+        // too: Firebird alone decides.
+        {
+            idx_t projected_col = 0;
+            idx_t src = 0;
+            duckdb::vector<std::string> values;
+            if (TryExtractTextList(**it, projected_col, values) &&
+                resolve_src_col(projected_col, src) &&
+                src < bind.column_descs.size() && !is_none_text_gated(src)) {
+                const auto &desc = bind.column_descs[src];
+                // Firebird 3 and 4 take 1500 values per IN. The other two are
+                // well below what they take per statement: a longer list is
+                // left to DuckDB.
+                static constexpr size_t kValuesPerIn = 1500;
+                static constexpr size_t kMaxValues = 15000;
+                static constexpr size_t kMaxBytes = 4000000;
+                const size_t value_bytes = 4 * static_cast<size_t>(MaxValue<int16_t>(desc.char_length, desc.sqllen));
+                if ((desc.sqltype == SQL_TEXT || desc.sqltype == SQL_VARYING) &&
+                    values.size() <= kMaxValues && values.size() * value_bytes <= kMaxBytes) {
+                    FirebirdBindData::ExtraPredicate ep;
+                    bool push = true;
+                    for (auto &value : values) {
+                        const auto fit = FitCharset(desc.character_set_id, value);
+                        if (fit == CharsetFit::UNKNOWN) {
+                            push = false;
+                            break;
+                        }
+                        // Values the column can't hold equal no row.
+                        Value param(value);
+                        if (fit == CharsetFit::LACKS_CHARACTER || !FirebirdColumnTakes(&desc, param)) continue;
+                        if (ep.params.size() % kValuesPerIn == 0) {
+                            if (!ep.params.empty()) ep.sql += ") OR ";
+                            ep.sql += col_expr(src) + " IN (?";
+                        } else {
+                            ep.sql += ", ?";
+                        }
+                        ep.params.push_back(std::move(param));
+                    }
+                    if (push) {
+                        ep.sql += ep.params.empty() ? "1=0" : ")";
+                        bind.extra_predicates.push_back(std::move(ep));
+                        it = filters.erase(it);
+                        continue;
+                    }
+                }
             }
         }
 

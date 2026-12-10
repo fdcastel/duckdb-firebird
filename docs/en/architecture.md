@@ -90,6 +90,11 @@ itself, and the scan can ignore them.
 | `DYNAMIC_FILTER`             | ⛔ ignored (DuckDB enforces it)      |
 | Anything else, and a constant the column can't hold | ⛔ residual (the scan applies it) |
 
+An `IN` list on a text column (also written as `col = 'a' OR col = 'b'`) is
+taken over before it becomes a `TableFilter`, as `NOT IN` is. DuckDB would push
+it as an optional filter and compare the rows again byte by byte, which drops
+those that match only by the column's collation or ignoring trailing spaces.
+
 Literal formatting covers TINYINT…HUGEINT, FLOAT/DOUBLE, DECIMAL,
 VARCHAR (single-quoted with embedded-quote escape), DATE, TIME,
 TIMESTAMP, BOOLEAN, and NULL.

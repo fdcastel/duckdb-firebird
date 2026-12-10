@@ -176,9 +176,8 @@ static TranslatedFilter TranslateConstant(const FilterColumn &column, Expression
     return result;
 }
 
-// `column IN (values)`. A value Firebird can't take (text longer than the
-// column, an infinite date) can't be in the column either: the others are
-// pushed, and the scan checks the whole list.
+// `column IN (values)`. A value the column can't hold (longer text, an
+// infinite date) equals no row, so pushing the others is still exact.
 static TranslatedFilter TranslateIn(const FilterColumn &column, const vector<Value> &values,
                                     std::vector<Value> &params_out) {
     TranslatedFilter result;
@@ -191,14 +190,10 @@ static TranslatedFilter TranslateIn(const FilterColumn &column, const vector<Val
     }
     const size_t saved = params_out.size();
     std::string list;
-    bool exact = true;
     for (auto &v : values) {
         std::string item;
         if (IsBindableType(v.type())) {
-            if (!FirebirdColumnTakes(column.desc, v)) {
-                exact = false;
-                continue;
-            }
+            if (!FirebirdColumnTakes(column.desc, v)) continue;
             item = "?";
             params_out.push_back(v);
         } else if (!SafeLiteralInline(v, item)) {
@@ -208,9 +203,8 @@ static TranslatedFilter TranslateIn(const FilterColumn &column, const vector<Val
         if (!list.empty()) list += ", ";
         list += item;
     }
-    if (list.empty()) return result;
-    result.sql = column.sql + " IN (" + list + ")";
-    result.exact = exact;
+    result.sql = list.empty() ? "(1=0)" : column.sql + " IN (" + list + ")";
+    result.exact = true;
     return result;
 }
 
@@ -234,7 +228,7 @@ public:
 
     TranslatedFilter Finish() {
         TranslatedFilter result;
-        result.exact = exact_;
+        result.exact = exact_ && !open_;
         if (open_) {
             params_.resize(saved_);
         } else {
@@ -475,6 +469,38 @@ static TranslatedFilter TranslateFilter(const FilterColumn &column, const TableF
     }
 }
 
+// Adds what the scan must apply of a filter whose translation is not exact.
+// Of an AND, only the conditions Firebird doesn't fully apply: the scan
+// compares text byte by byte, so checking the others again could drop rows
+// that match by the column's collation.
+static void AddScanFilters(const FilterColumn &column, column_t projected_col, const TableFilter &filter,
+                           std::vector<FirebirdQueryBuilder::ScanFilter> &out) {
+    std::vector<Value> unused;
+#ifdef FIREBIRD_DUCKDB_V2
+    if (filter.filter_type == TableFilterType::EXPRESSION_FILTER) {
+        auto &ef = filter.Cast<ExpressionFilter>();
+        if (ef.expr && ef.expr->GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+            ef.expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+            for (auto &child : ef.expr->Cast<BoundConjunctionExpression>().GetChildren()) {
+                if (TranslateFilterExpression(column, *child, unused).exact) continue;
+                auto owned = make_shared_ptr<ExpressionFilter>(child->Copy());
+                const TableFilter *ptr = owned.get();
+                out.push_back({projected_col, ptr, std::move(owned)});
+            }
+            return;
+        }
+    }
+#endif
+    if (filter.filter_type == FB_TFT(CONJUNCTION_AND)) {
+        for (auto &child : filter.Cast<LegacyConjunctionAndFilter>().child_filters) {
+            if (TranslateFilter(column, *child, unused).exact) continue;
+            AddScanFilters(column, projected_col, *child, out);
+        }
+        return;
+    }
+    out.push_back({projected_col, &filter});
+}
+
 // A predicate that touches a Firebird CHARACTER SET NONE text column
 // CANNOT be safely pushed down when `none_encoding != STRICT`: the
 // SqlLiteral we'd emit is UTF-8 (DuckDB's internal encoding), but the
@@ -622,7 +648,7 @@ FirebirdQueryBuilder::Result FirebirdQueryBuilder::Build(
                 r.pushed_filter_sql.push_back(translated.sql);
             }
             if (!translated.exact) {
-                r.scan_filters.push_back({projected_col, &filter});
+                AddScanFilters(column, projected_col, filter, r.scan_filters);
             }
             if (!translated.exact || translated.sql.empty()) {
                 r.residual_filter_indices.push_back(filter_idx);
